@@ -27,7 +27,13 @@ nonisolated struct USGSEarthquakeClient: Sendable {
     /// USGS rejects queries that would return more than 20,000 events.
     static let maxEventsPerRequest = 20_000
 
+    struct BoundingBox: Sendable {
+        var minLatitude, maxLatitude, minLongitude, maxLongitude: Double
+    }
+
     var minMagnitude: Double = 2.5
+    /// Optional geographic filter; nil means worldwide.
+    var region: BoundingBox?
     var session: URLSession = .shared
 
     /// Number of events in the window (`/count` endpoint).
@@ -86,6 +92,14 @@ nonisolated struct USGSEarthquakeClient: Sendable {
             URLQueryItem(name: "endtime", value: end.formatted(.iso8601)),
             URLQueryItem(name: "minmagnitude", value: String(minMagnitude))
         ] + extra
+        if let region {
+            components.queryItems? += [
+                URLQueryItem(name: "minlatitude", value: String(region.minLatitude)),
+                URLQueryItem(name: "maxlatitude", value: String(region.maxLatitude)),
+                URLQueryItem(name: "minlongitude", value: String(region.minLongitude)),
+                URLQueryItem(name: "maxlongitude", value: String(region.maxLongitude))
+            ]
+        }
 
         guard let url = components.url else { throw ClientError.badURL }
         let (data, response) = try await session.data(from: url)
