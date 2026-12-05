@@ -98,6 +98,10 @@ nonisolated struct StressZone: Codable, Sendable, Identifiable {
     var hostProbability: Double
     var dominantMechanism: Mechanism
     var epistemicShare: Double
+    /// Nearest mapped tectonic feature, e.g. "San Andreas Fault (12 km)". Optional for older saves.
+    var tectonicSetting: String?
+    /// Physical magnitude ceiling used for this zone's simulations.
+    var maxMagnitude: Double?
 }
 
 nonisolated struct CurrentStressArea: Codable, Sendable, Identifiable {
@@ -183,6 +187,28 @@ nonisolated struct AlleyaRunResult: Sendable {
     var forecastLog: [AlleyaForecast]
 }
 
+/// Downloadable snapshot of the data used by the cellular automaton.
+nonisolated struct AlleyaExport: Encodable, Sendable {
+    struct StageLayout: Encodable, Sendable {
+        var stage: String
+        var firstRow: Int
+        var rowCount: Int
+        var firstCell: Int
+        var cellCount: Int
+    }
+
+    var exportedAt: Date
+    var gridSide: Int
+    var historyStart: Date
+    var cutoff: Date
+    /// Which rows / cell indices of `state.grid.cells` belong to each stage.
+    var stages: [StageLayout]
+    /// The USGS events the automaton perceived and learned from.
+    var inputEvents: [Earthquake]
+    /// Full automaton state: cells, relationships, memory, hypotheses, parameters, history.
+    var state: AlleyaState
+}
+
 nonisolated struct AblationResult: Sendable, Identifiable {
     var id: String { name }
     var name: String
@@ -194,9 +220,6 @@ nonisolated struct AblationResult: Sendable, Identifiable {
 actor AlleyaEngine {
     static let forecastDays = 30.0
     static let historyDays = 365.0
-    /// A location becomes an F zone when P(M4.5+ within 30 days) reaches this level.
-    static let minimumZoneProbability = 0.05
-    static let maximumZones = 15
     static let maximumCurrentStressAreas = 25
 
     private var state: AlleyaState
@@ -364,6 +387,9 @@ actor AlleyaEngine {
             log.append("Relationships: \(state.relationships.filter { $0.status == .predictive }.count) predictive "
                 + "(statistical, not proven causal), \(retired) retired this cycle.")
             log.append("Simulation: \(simulation.trajectories) trajectories, \(simulation.constraintViolations) constraint corrections.")
+            let onStructures = active.filter { TectonicPrior.contexts[$0].label != nil }.count
+            log.append("Tectonic prior: \(onStructures) of \(active.count) active bins lie on mapped faults, "
+                + "subduction zones or volcanic fields.")
         }
 
         // 7. Validation + feedback distribution
@@ -407,14 +433,10 @@ actor AlleyaEngine {
             largeProbabilities[p.bin] = p.largeProbability[2]
         }
 
-        // Future stress zones: locations most likely to produce an M4.5+ in the next 30 days,
-        // always including the single most likely host of the region's largest quake.
-        var zoneSlots = probabilities.indices
-            .filter { probabilities[$0].largeProbability[2] >= minimumZoneProbability }
+        // Future stress zones: every evaluated location, most likely first. The map filters them
+        // by the user's chosen acceptance percentage, so changing it needs no new forecast.
+        let zoneSlots = probabilities.indices
             .sorted { probabilities[$0].largeProbability[2] > probabilities[$1].largeProbability[2] }
-            .prefix(maximumZones)
-            .map { $0 }
-        if !zoneSlots.contains(bestSlot) { zoneSlots.insert(bestSlot, at: 0) }
         let zones: [StressZone] = zoneSlots.compactMap { slot in
             let p = probabilities[slot]
             guard let magnitude = p.zoneMagnitude, let low = p.zoneMagnitudeLow,
@@ -430,7 +452,9 @@ actor AlleyaEngine {
                 stressIndex: backgroundCount > 0 ? p.expectedCount / backgroundCount : 1,
                 hostProbability: p.hostProbability,
                 dominantMechanism: Mechanism(rawValue: leading) ?? .background,
-                epistemicShare: p.epistemicShare)
+                epistemicShare: p.epistemicShare,
+                tectonicSetting: TectonicPrior.contexts[p.bin].label,
+                maxMagnitude: TectonicPrior.contexts[p.bin].maxMagnitude)
         }
 
         // Current stress: where prior quakes released the most strain in the last 30 days.
@@ -520,7 +544,9 @@ actor AlleyaEngine {
             for (slot, set) in state.hypothesisSets.enumerated() where slot < probabilities.count {
                 let p = probabilities[slot]
                 let observed = largest[set.bin]
-                let predicted = p.magnitudeMedian ?? alleyaCompletenessMagnitude
+                // Compare with this area's own predicted largest magnitude — not the larger value
+                // conditional on hosting the region's maximum, which biased memory downward.
+                let predicted = p.zoneMagnitude ?? alleyaCompletenessMagnitude
                 let error = observed.map { $0 - predicted } ?? 0
                 let o = (observed ?? 0) >= alleyaLargeMagnitude ? 1.0 : 0
                 let miss = abs(p.largeProbability[2] - o) > 0.5
@@ -543,9 +569,14 @@ actor AlleyaEngine {
         // Coordination broadcasts the results to relationships, probability and perception.
         if coordinationEnabled {
             for i in state.relationships.indices {
-                guard let helped = migrationHelped[state.relationships[i].target] else { continue }
+                let link = state.relationships[i]
+                guard link.status != .retired, let helped = migrationHelped[link.target] else { continue }
+                // Credit only links that pushed the migration signal (same rule as migrationSignal):
+                // strength × source anomaly > 0. Scaling the magnitude keeps the sign intact.
+                let sourceZ = min(max(perception.bins[link.source].anomaly, -3), 3) / 3
+                guard link.strength * sourceZ > 0 else { continue }
                 let factor = helped ? 1 + lr * 0.5 : 1 - lr * 0.5
-                state.relationships[i].strength = min(max(state.relationships[i].strength * factor, -1), 1)
+                state.relationships[i].strength = min(max(link.strength * factor, -1), 1)
             }
 
             let predictedTotal = probabilities.reduce(0) { $0 + $1.expectedCount }
@@ -566,6 +597,33 @@ actor AlleyaEngine {
 
         state.parameters.explorationRate = max(state.parameters.minimumExplorationRate,
                                                state.parameters.explorationRate * state.parameters.explorationDecay)
+    }
+
+    // MARK: Export
+
+    /// Writes the automaton's current state plus its input events to a JSON file and returns its URL.
+    func exportFile(events: [Earthquake], historyStart: Date, cutoff: Date) throws -> URL {
+        let export = AlleyaExport(
+            exportedAt: .now,
+            gridSide: AlleyaGrid.side,
+            historyStart: historyStart,
+            cutoff: cutoff,
+            stages: AlleyaStage.allCases.map {
+                .init(stage: $0.title, firstRow: $0.rows.lowerBound, rowCount: $0.rows.count,
+                      firstCell: $0.cellRange.lowerBound, cellCount: $0.cellCount)
+            },
+            inputEvents: events,
+            state: state)
+
+        let encoder = Self.encoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(export)
+
+        let day = cutoff.formatted(.iso8601.year().month().day())
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Alleya-automaton-\(day).json")
+        try data.write(to: url, options: .atomic)
+        return url
     }
 
     // MARK: Persistence

@@ -35,6 +35,20 @@ nonisolated struct BinObservation: Sendable {
     var unusual = false
     var isolated = false         // unusual while every neighbour is calm
 
+    /// Expected count in a 30-day window, estimated only from activity *older* than `excludingDays`
+    /// so a swarm in the window being tested does not inflate (and damp) its own baseline. A weak
+    /// prior of 0.5 events per 30 days keeps short histories from producing extreme z-scores.
+    func baselineMonthly(historyDays: Double, excludingDays: Double = 30) -> Double {
+        let olderCount: Int
+        switch excludingDays {
+        case ..<30: olderCount = totalCount
+        case ..<60: olderCount = totalCount - recentCount
+        default: olderCount = totalCount - recentCount - previousCount
+        }
+        let olderDays = max(historyDays - excludingDays, 0)
+        return (Double(olderCount) + 0.5) / (olderDays + 30) * 30
+    }
+
     /// Energy- and recency-weighted epicentre, falling back to the bin centre.
     var epicenter: (latitude: Double, longitude: Double)? {
         locationWeight > 0 ? (weightedLatitude / locationWeight, weightedLongitude / locationWeight) : nil
@@ -102,9 +116,11 @@ nonisolated enum PerceptionStage {
 
         for b in 0..<ForecastRegion.binCount {
             let obs = report.bins[b]
-            let expected = Double(obs.totalCount) * 30 / report.historyDays
-            report.bins[b].anomaly = (Double(obs.recentCount) - expected) / sqrt(expected + 0.5)
-            report.bins[b].previousAnomaly = (Double(obs.previousCount) - expected) / sqrt(expected + 0.5)
+            // Each window is compared with the activity that preceded it, never with itself.
+            let expectedRecent = obs.baselineMonthly(historyDays: report.historyDays, excludingDays: 30)
+            let expectedPrevious = obs.baselineMonthly(historyDays: report.historyDays, excludingDays: 60)
+            report.bins[b].anomaly = (Double(obs.recentCount) - expectedRecent) / sqrt(expectedRecent + 0.5)
+            report.bins[b].previousAnomaly = (Double(obs.previousCount) - expectedPrevious) / sqrt(expectedPrevious + 0.5)
         }
 
         // Cellular rule: a perception cell activates from its own anomaly and its neighbours'.
@@ -232,7 +248,9 @@ nonisolated enum RelationshipStage {
             let r = relationships[index]
             guard r.status != .retired else { continue }
             let zs = min(max(perception.bins[r.source].anomaly, -3), 3) / 3
-            signal += max(0, r.strength * zs) * (r.status == .predictive ? 1 : 0.5)
+            // Links along the same mapped fault or trench carry stress transfer more readily.
+            let structural = TectonicPrior.shareStructure(r.source, r.target) ? 1.5 : 1
+            signal += max(0, r.strength * zs) * (r.status == .predictive ? 1 : 0.5) * structural
         }
         return signal
     }
@@ -256,9 +274,12 @@ nonisolated struct MemoryEpisode: Codable, Sendable {
 }
 
 nonisolated struct MemoryRecall: Sendable {
+    /// Weighted mean (observed − predicted) magnitude over matched episodes that had an event.
     var bias = 0.0
     var largeEventRate = 0.0
     var matches = 0
+    /// Magnitude errors of matched episodes, used for per-area Student-t interval widening.
+    var residuals: [Double] = []
 }
 
 nonisolated enum MemoryStage {
@@ -277,24 +298,47 @@ nonisolated enum MemoryStage {
     /// k-nearest similar past conditions. Only episodes whose outcome was known by `cutoff`
     /// are eligible, so memory never leaks future outcomes into a prediction.
     static func recall(features: [Double], cutoff: Date, memory: [MemoryEpisode], k: Int = 8) -> MemoryRecall {
+        let eligible = memory.filter { $0.windowEnd <= cutoff }
+        guard !eligible.isEmpty else { return MemoryRecall() }
+
+        // Standardize each feature by its spread across eligible memories so no single feature
+        // (e.g. log counts) dominates the similarity.
+        var scale = [Double](repeating: 1, count: features.count)
+        if eligible.count >= 2 {
+            for j in features.indices {
+                let values = eligible.map { $0.features[j] }
+                let mean = values.reduce(0, +) / Double(values.count)
+                let variance = values.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(values.count - 1)
+                scale[j] = max(sqrt(variance), 1e-3)
+            }
+        }
+
         var scored: [(distance: Double, episode: MemoryEpisode)] = []
-        for episode in memory where episode.windowEnd <= cutoff {
+        for episode in eligible {
             var d = 0.0
-            for j in features.indices { d += (features[j] - episode.features[j]) * (features[j] - episode.features[j]) }
+            for j in features.indices {
+                let z = (features[j] - episode.features[j]) / scale[j]
+                d += z * z
+            }
             scored.append((sqrt(d), episode))
         }
-        guard !scored.isEmpty else { return MemoryRecall() }
         scored.sort { $0.distance < $1.distance }
+
         var recall = MemoryRecall()
-        var totalWeight = 0.0
+        var totalWeight = 0.0, biasWeight = 0.0
         for (distance, episode) in scored.prefix(k) {
             let w = 1 / (0.05 + distance)
             totalWeight += w
-            recall.bias += w * episode.magnitudeError
             recall.largeEventRate += w * ((episode.observedMagnitude ?? 0) >= alleyaLargeMagnitude ? 1 : 0)
             recall.matches += 1
+            // Magnitude bias only from episodes where something actually happened.
+            if episode.observedMagnitude != nil {
+                biasWeight += w
+                recall.bias += w * episode.magnitudeError
+                recall.residuals.append(episode.magnitudeError)
+            }
         }
-        recall.bias /= totalWeight
+        recall.bias = biasWeight > 0 ? recall.bias / biasWeight : 0
         recall.largeEventRate /= totalWeight
         return recall
     }
@@ -387,15 +431,20 @@ nonisolated enum HypothesisStage {
             if !hypothesesEnabled { set.weights = [1, 0, 0, 0] }
             let obs = perception.bins[bin]
 
-            // Background: Gamma(0.5, 365 d) prior updated with the bin's history.
-            set.rateShape = 0.5 + Double(obs.totalCount)
+            let tectonics = TectonicPrior.contexts[bin]
+
+            // Background: Gamma(α₀, 365 d) prior updated with the bin's history. Bins on mapped
+            // faults, subduction zones or volcanic fields get up to 5× the prior rate of bins far
+            // from any structure (α₀ from 0.25 to 1.25).
+            set.rateShape = 0.5 * (0.5 + 2 * tectonics.proximity) + Double(obs.totalCount)
             set.rateRate = (365 + perception.historyDays) / state.rateScale
             let background = set.rateShape / set.rateRate
 
-            // b-value: exponential magnitude likelihood with a Gamma prior centred on b = 1.
+            // b-value: exponential magnitude likelihood with a Gamma prior centred on the setting's
+            // typical b-value (1.0 tectonic, 1.3 volcanic).
             let excess = obs.magnitudes.reduce(0) { $0 + ($1 - alleyaCompletenessMagnitude) }
             set.bShape = 10 + Double(obs.magnitudes.count)
-            set.bRate = 10 / log(10.0) + excess
+            set.bRate = 10 / (tectonics.priorBValue * log(10.0)) + excess
 
             // Clustering: Reasenberg–Jones expected count over the next 30 days.
             let a = -1.67, b = 0.91, p = 1.08, c = 0.05
@@ -412,7 +461,7 @@ nonisolated enum HypothesisStage {
                     into: bin, incoming: incoming, perception: perception, relationships: state.relationships))
                 : 0
 
-            let expectedRecent = Double(obs.totalCount) * 30 / perception.historyDays
+            let expectedRecent = obs.baselineMonthly(historyDays: perception.historyDays, excludingDays: 30)
             let deficit = expectedRecent >= 3 && Double(obs.recentCount) <= expectedRecent - 2 * sqrt(expectedRecent)
             let quiescence = deficit ? 0.5 * background : 0
 
@@ -556,9 +605,11 @@ nonisolated enum SimulationStage {
                 guard count >= (stochastic ? 1 : 0.05) else { continue }
                 let u = stochastic ? state.rng.uniform() : 0.5
                 var magnitude = alleyaCompletenessMagnitude - log10(max(1 - pow(u, 1 / count), 1e-12)) / bValue
-                if !magnitude.isFinite || magnitude > 9.5 {
+                // Physical ceiling from the tectonic setting (megathrust, crustal fault or interior).
+                let ceiling = TectonicPrior.contexts[set.bin].maxMagnitude
+                if !magnitude.isFinite || magnitude > ceiling {
                     result.constraintViolations += 1
-                    magnitude = 9.5
+                    magnitude = ceiling
                 }
                 flags[slot] = magnitude >= alleyaLargeMagnitude
                 result.slotMagnitudes[slot].append(magnitude)
@@ -627,15 +678,22 @@ nonisolated enum ProbabilityStage {
                          bayesian: Bool) -> [SlotProbability] {
         let n = Double(max(simulation.trajectories, 1))
 
-        // Student-t predictive widening from validated magnitude errors (small-sample honest).
-        var widening = 0.0
-        let residuals = state.magnitudeResiduals.suffix(50)
-        if bayesian, residuals.count >= 3 {
-            let mean = residuals.reduce(0, +) / Double(residuals.count)
-            let variance = residuals.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(residuals.count - 1)
+        // Student-t predictive widening from validated magnitude errors (small-sample honest):
+        // t₀.₉₅(k−1) · s · √(1 + 1/k). Fewer residuals → larger t → wider interval.
+        func studentTWidening<C: Collection>(_ residuals: C) -> Double where C.Element == Double {
+            guard bayesian, residuals.count >= 3 else { return 0 }
             let k = Double(residuals.count)
-            widening = Distributions.studentT95(degreesOfFreedom: k - 1) * sqrt(variance) * sqrt(1 + 1 / k)
+            let mean = residuals.reduce(0, +) / k
+            let variance = residuals.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / (k - 1)
+            return Distributions.studentT95(degreesOfFreedom: k - 1) * sqrt(variance) * sqrt(1 + 1 / k)
         }
+        let regionResiduals = state.magnitudeResiduals.suffix(50)
+        let regionWidening = studentTWidening(regionResiduals)
+        // Systematic offset of past region-level forecasts (observed − forecast), shrunk toward 0
+        // when there are few validated cycles. Only past, closed windows contribute.
+        let regionBias = bayesian && !regionResiduals.isEmpty
+            ? regionResiduals.reduce(0, +) / (Double(regionResiduals.count) + 5)
+            : 0
 
         var output: [SlotProbability] = []
         for (slot, set) in state.hypothesisSets.enumerated() {
@@ -658,8 +716,12 @@ nonisolated enum ProbabilityStage {
                 epistemicVariance: epistemic,
                 aleatoricVariance: meanCount)
 
-            let bias = recall.matches >= 3 ? 0.5 * recall.bias : 0
-            if let host = interval(simulation.hostMagnitudes[slot], bias: bias, widening: widening) {
+            let bias = recall.residuals.count >= 3 ? 0.5 * recall.bias : 0
+            // Prefer errors from similar past situations in comparable areas; fall back to region-wide.
+            let widening = recall.residuals.count >= 3 ? studentTWidening(recall.residuals) : regionWidening
+            // Memory bias is measured against the area's own magnitude, so it corrects the zone
+            // estimate only; the host estimate is debiased and widened with region-level residuals.
+            if let host = interval(simulation.hostMagnitudes[slot], bias: regionBias, widening: regionWidening) {
                 probability.magnitudeMedian = host.median
                 probability.magnitudeLow = host.low
                 probability.magnitudeHigh = host.high
@@ -809,6 +871,7 @@ nonisolated enum CoordinationStage {
                     + 2 * state.binError[b]
                     + 0.3 * abs(obs.anomaly)
                     + (obs.largeRecentEvents.isEmpty ? 0 : 1)
+                    + TectonicPrior.contexts[b].proximity
                 : Double(obs.totalCount)
             priorities.append((b, priority))
             state.grid.transition(.coordination, b, input: priority / 3 - 1)

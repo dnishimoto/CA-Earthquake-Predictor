@@ -7,7 +7,7 @@ import Foundation
 import CoreLocation
 
 /// A single USGS earthquake event.
-nonisolated struct Earthquake: Identifiable, Hashable, Sendable {
+nonisolated struct Earthquake: Identifiable, Hashable, Sendable, Codable {
     let id: String
     let magnitude: Double
     let place: String
