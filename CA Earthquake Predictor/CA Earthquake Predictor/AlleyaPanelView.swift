@@ -7,6 +7,9 @@
 //
 
 import SwiftUI
+import SceneKit
+import SwiftUI
+
 
 struct AlleyaPanelView: View {
     let result: AlleyaRunResult
@@ -14,6 +17,7 @@ struct AlleyaPanelView: View {
     let historyEvents: [Earthquake]
     let historyStart: Date
     let cutoff: Date
+    var onReset: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var ablation: [AblationResult] = []
@@ -95,7 +99,12 @@ struct AlleyaPanelView: View {
             .confirmationDialog("Erase everything Alleya has learned?", isPresented: $confirmReset,
                                 titleVisibility: .visible) {
                 Button("Reset", role: .destructive) {
-                    Task { await engine.reset() }
+                    Task {
+                        await engine.reset()
+                        ablation = []
+                        onReset?()
+                        dismiss()
+                    }
                 }
             }
         }
@@ -136,69 +145,3 @@ struct AlleyaGridCanvas: View {
     }
 }
 
-// MARK: - Rows
-
-private struct MetricsRows: View {
-    let metrics: AlleyaMetrics
-
-    var body: some View {
-        row("Validated 30-day cycles", Double(metrics.cycles), digits: 0)
-        row("Magnitude MAE", metrics.magnitudeMAE)
-        row("Magnitude RMSE", metrics.magnitudeRMSE)
-        row("Mean location error (km)", metrics.meanDistanceKm, digits: 0)
-        row("Location hit rate", metrics.hostHitRate)
-        row("Location NLL", metrics.hostNLL)
-        row("Joint NLL (top 2 locations)", metrics.jointNLL)
-        row("CRPS (regional max magnitude)", metrics.crps)
-        row("Brier score (M4.5+)", metrics.brier, digits: 3)
-        row("Calibration error (ECE)", metrics.calibrationError, digits: 3)
-        row("90% interval coverage", metrics.intervalCoverage)
-        row("Mean interval width", metrics.intervalWidth)
-        row("Adaptation gain (MAE early − late)", metrics.adaptationGain)
-        row("Processing time (s)", metrics.processingSeconds, digits: 1)
-        row("Memory (KB)", Double(metrics.memoryBytes) / 1024, digits: 0)
-    }
-
-    private func row(_ title: String, _ value: Double, digits: Int = 2) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Text(value.isFinite ? value.formatted(.number.precision(.fractionLength(digits))) : "—")
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-        }
-        .font(.footnote)
-    }
-}
-
-private struct ForecastLogRow: View {
-    let forecast: AlleyaForecast
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("\(forecast.windowStart.formatted(date: .abbreviated, time: .omitted)) – "
-                + "\(forecast.windowEnd.formatted(date: .abbreviated, time: .omitted))")
-                .font(.subheadline.bold())
-            Text("Forecast M\(forecast.magnitude.formatted(.number.precision(.fractionLength(1)))) at "
-                + "\(forecast.latitude.formatted(.number.precision(.fractionLength(1)))), "
-                + "\(forecast.longitude.formatted(.number.precision(.fractionLength(1))))")
-                .font(.footnote)
-            if let outcome = forecast.outcome {
-                Text(outcomeText(outcome))
-                    .font(.footnote)
-                    .foregroundStyle(outcome.hostHit ? .green : .orange)
-            } else {
-                Text("Awaiting outcome")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private func outcomeText(_ outcome: CycleRecord) -> String {
-        guard let observed = outcome.observedLargest else { return "No M2.5+ events observed" }
-        var text = "Observed largest M\(observed.formatted(.number.precision(.fractionLength(1))))"
-        if let km = outcome.distanceKm { text += ", \(Int(km)) km away" }
-        return text + (outcome.hostHit ? " — location hit" : " — location miss")
-    }
-}

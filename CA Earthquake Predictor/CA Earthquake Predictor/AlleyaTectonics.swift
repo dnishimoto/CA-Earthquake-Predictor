@@ -26,7 +26,7 @@ nonisolated struct TectonicContext: Sendable {
     var proximity: Double
     /// Largest physically plausible magnitude for this setting.
     var maxMagnitude: Double
-    /// Prior mean Gutenberg–Richter b-value.
+    /// Prior mean Gutenberg–Richter b-value: 1.3 within reach of a volcano, otherwise 1.0.
     var priorBValue: Double
 
     /// Short description for the UI, e.g. "San Andreas Fault (12 km)".
@@ -78,7 +78,9 @@ nonisolated enum TectonicPrior {
         if structureDistance <= structureReachKm {
             maxMagnitude = isSubduction ? 9.5 : 8.3
         }
-        let volcanic = volcanoDistance <= volcanoReachKm && structureDistance > structureReachKm
+        // A volcano within reach sets the volcanic b-value prior even when a fault or trench is also
+        // nearby (e.g. arc volcanoes above subduction zones); the structure still sets maxMagnitude.
+        let volcanic = volcanoDistance <= volcanoReachKm
         return TectonicContext(
             nearestStructureID: best?.line.id,
             nearestStructureName: best?.line.name,

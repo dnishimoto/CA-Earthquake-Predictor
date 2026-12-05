@@ -512,6 +512,38 @@ struct SimulationAndProbabilityTests {
         #expect(a.regionMax == b.regionMax)
     }
 
+    @Test func deterministicProjectionUsesTheMedianOfThePoissonMaximum() {
+        let bin = ForecastRegion.bin(latitude: 35.9, longitude: -120.4)!
+
+        // Mean 0.5 events per 30 days: P(no event) = e^−0.5 > ½, so the median outcome is no event.
+        var quiet = Self.state(bins: [bin], shape: 0.5, rate: 30, bValue: 1)
+        var quietResult = SimulationResult(slotCount: 1)
+        SimulationStage.simulate(into: &quietResult, state: &quiet, stochastic: false, sampleParameters: false)
+        #expect(quietResult.slotMagnitudes[0].isEmpty)
+
+        // Mean 100 events, b = 1: median max = Mc + log10(100 / ln 2).
+        var busy = Self.state(bins: [bin], shape: 100, rate: 30, bValue: 1)
+        var busyResult = SimulationResult(slotCount: 1)
+        SimulationStage.simulate(into: &busyResult, state: &busy, stochastic: false, sampleParameters: false)
+        let expected = alleyaCompletenessMagnitude + log10(100 / log(2.0))
+        #expect(abs((busyResult.slotMagnitudes[0].first ?? 0) - expected) < 1e-9)
+    }
+
+    @Test func closeCallBatchCreditsEverySimulationCellConsistently() {
+        let bin = ForecastRegion.bin(latitude: 35.9, longitude: -120.4)!
+        var state = Self.state(bins: [bin], shape: 100, rate: 10, bValue: 1)
+        var result = SimulationResult(slotCount: 1)
+        SimulationStage.simulate(into: &result, state: &state, stochastic: true, sampleParameters: true)
+        SimulationStage.simulate(into: &result, state: &state, stochastic: true, sampleParameters: true)
+
+        #expect(result.trajectories == 2 * AlleyaStage.simulation.cellCount)
+        #expect(SimulationStage.cell(forTrajectory: 1_234) == 234)
+        // Each cell was written once per batch — no cell skipped, none written twice in one batch.
+        #expect((0..<AlleyaStage.simulation.cellCount).allSatisfy { state.grid[.simulation, $0].updates == 2 })
+        // The cell holds the value of the latest trajectory mapped to it.
+        #expect(state.grid[.simulation, 999].value == result.regionMax[1_999])
+    }
+
     @Test func probabilitiesAreCoherentAndIntervalsOrdered() {
         let bins = [ForecastRegion.bin(latitude: 35.9, longitude: -120.4)!,
                     ForecastRegion.bin(latitude: 57.0, longitude: -155.0)!]   // Kodiak, inside the region

@@ -32,6 +32,8 @@ nonisolated struct AlleyaState: Codable, Sendable {
     var forecastLog: [AlleyaForecast] = []
     /// End of the latest outcome window already learned from.
     var trainedThrough: Date?
+    /// Physics-layer parameters fitted from validated windows (nil until the first update).
+    var physicsCalibration: PhysicsCalibration?
     var rng: SeededGenerator
 
     init(seed: UInt64 = 0xA11E_7A) {
@@ -102,6 +104,8 @@ nonisolated struct StressZone: Codable, Sendable, Identifiable {
     var tectonicSetting: String?
     /// Physical magnitude ceiling used for this zone's simulations.
     var maxMagnitude: Double?
+    /// Physics-layer diagnostics (ETAS, ΔCFS, geodesy, renewal, fluids, completeness). Optional for older saves.
+    var physics: ZonePhysics?
 }
 
 nonisolated struct CurrentStressArea: Codable, Sendable, Identifiable {
@@ -224,6 +228,14 @@ actor AlleyaEngine {
 
     private var state: AlleyaState
     private let storeURL: URL?
+    /// Fault, fluid, geodetic and slow-slip inputs for the physics layer.
+    private var physicsInputs = PhysicsInputs.northAmericaDefaults
+
+    /// Replaces the physics inputs, e.g. with live GNSS strain rates, slow-slip events, injection
+    /// records or focal mechanisms.
+    func setPhysicsInputs(_ inputs: PhysicsInputs) {
+        physicsInputs = inputs
+    }
 
     init(persistent: Bool = true) {
         let url = persistent ? Self.defaultStoreURL() : nil
@@ -266,7 +278,7 @@ actor AlleyaEngine {
         }
 
         let forecast = Self.walkForward(state: &state, events: events, historyStart: historyStart,
-                                        cutoff: cutoff, disabled: [], log: &log)
+                                        cutoff: cutoff, disabled: [], physics: physicsInputs, log: &log)
         if let forecast {
             state.forecastLog.removeAll { $0.outcome == nil && $0.windowStart == forecast.windowStart }
             state.forecastLog.append(forecast)
@@ -290,16 +302,18 @@ actor AlleyaEngine {
     func runAblation(events: [Earthquake], historyStart: Date, cutoff: Date) -> [AblationResult] {
         let removable: [AlleyaStage] = [.relationship, .memory, .hypothesis, .simulation,
                                         .probability, .validation, .coordination]
-        let variants: [(String, Set<AlleyaStage>)] = [("Full architecture", [])]
-            + removable.map { ("Without \($0.title)", [$0]) }
+        let inputs = physicsInputs
+        let variants: [(String, Set<AlleyaStage>, PhysicsInputs?)] = [("Full architecture", [], inputs)]
+            + removable.map { ("Without \($0.title)", [$0], inputs) }
+            + [("Without physics layer", [], nil)]
         let clock = ContinuousClock()
 
-        return variants.map { name, disabled in
+        return variants.map { name, disabled, physics in
             var fresh = AlleyaState()
             var log: [String] = []
             let started = clock.now
             _ = Self.walkForward(state: &fresh, events: events, historyStart: historyStart,
-                                 cutoff: cutoff, disabled: disabled, log: &log)
+                                 cutoff: cutoff, disabled: disabled, physics: physics, log: &log)
             let elapsed = started.duration(to: clock.now)
             let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
             return AblationResult(name: name, metrics: AlleyaMetrics(
@@ -309,8 +323,10 @@ actor AlleyaEngine {
 
     // MARK: Pipeline
 
+    /// `physics` nil disables the physics layer (used by the ablation study).
     static func walkForward(state: inout AlleyaState, events: [Earthquake], historyStart: Date, cutoff: Date,
-                            disabled: Set<AlleyaStage>, log: inout [String]) -> AlleyaForecast? {
+                            disabled: Set<AlleyaStage>, physics: PhysicsInputs? = .northAmericaDefaults,
+                            log: inout [String]) -> AlleyaForecast? {
         let window = forecastDays * 86_400
         var t = historyStart.addingTimeInterval(60 * 86_400)
         var learned = 0
@@ -320,7 +336,7 @@ actor AlleyaEngine {
             if state.trainedThrough.map({ end > $0 }) ?? true {
                 let outcome = events.filter { $0.time >= t && $0.time < end }
                 _ = cycle(state: &state, events: events, historyStart: historyStart, cutoff: t,
-                          outcome: outcome, disabled: disabled, log: &log)
+                          outcome: outcome, disabled: disabled, physics: physics, log: &log)
                 state.trainedThrough = end
                 learned += 1
             }
@@ -328,20 +344,28 @@ actor AlleyaEngine {
         }
         log.append("Walk-forward learning: \(learned) new validated 30-day cycles (\(state.cycleHistory.count) total).")
         return cycle(state: &state, events: events, historyStart: historyStart, cutoff: cutoff,
-                     outcome: nil, disabled: disabled, log: &log)
+                     outcome: nil, disabled: disabled, physics: physics, log: &log)
     }
 
     /// One pass through all eight stages. `outcome` is nil for a live forecast and contains the
     /// window's real events during walk-forward learning.
     static func cycle(state: inout AlleyaState, events: [Earthquake], historyStart: Date, cutoff: Date,
-                      outcome: [Earthquake]?, disabled: Set<AlleyaStage>, log: inout [String]) -> AlleyaForecast? {
+                      outcome: [Earthquake]?, disabled: Set<AlleyaStage>,
+                      physics inputs: PhysicsInputs? = .northAmericaDefaults,
+                      log: inout [String]) -> AlleyaForecast? {
         let enabled = { (stage: AlleyaStage) in !disabled.contains(stage) }
 
         // 1. Perception
         let perception = PerceptionStage.perceive(events: events, historyStart: historyStart,
                                                   cutoff: cutoff, state: &state)
+        // Physics layer: ETAS, ΔCFS, geodesy, slow slip, fluids, renewal and Mc(t) from pre-cutoff data.
+        let physics = inputs.map {
+            PhysicsStage.compute(events: events, historyStart: historyStart, cutoff: cutoff, perception: perception,
+                                 inputs: $0, calibration: state.physicsCalibration)
+        }
         // 8. Coordination allocates attention
-        let active = CoordinationStage.allocate(perception: perception, state: &state, enabled: enabled(.coordination))
+        let active = CoordinationStage.allocate(perception: perception, state: &state, enabled: enabled(.coordination),
+                                                physics: physics)
         guard !active.isEmpty else {
             log.append("Perception found no usable events before \(cutoff.formatted()).")
             return nil
@@ -351,7 +375,8 @@ actor AlleyaEngine {
         if enabled(.relationship) { retired = RelationshipStage.learn(perception: perception, state: &state) }
         // 4. Hypotheses
         HypothesisStage.generate(activeBins: active, perception: perception, state: &state,
-                                 relationshipsEnabled: enabled(.relationship), hypothesesEnabled: enabled(.hypothesis))
+                                 relationshipsEnabled: enabled(.relationship), hypothesesEnabled: enabled(.hypothesis),
+                                 physics: physics)
         // 3. Memory recall for each active bin
         let recalls: [MemoryRecall] = enabled(.memory)
             ? state.hypothesisSets.map {
@@ -375,7 +400,8 @@ actor AlleyaEngine {
         }
 
         guard let forecast = makeForecast(probabilities: probabilities, simulation: simulation,
-                                          perception: perception, state: state, cutoff: cutoff) else { return nil }
+                                          perception: perception, state: state, cutoff: cutoff,
+                                          physics: physics) else { return nil }
 
         if outcome == nil {
             let redundant = state.hypothesisSets.reduce(0) { $0 + $1.extras.dropFirst().filter { $0 <= 0 }.count }
@@ -390,6 +416,19 @@ actor AlleyaEngine {
             let onStructures = active.filter { TectonicPrior.contexts[$0].label != nil }.count
             log.append("Tectonic prior: \(onStructures) of \(active.count) active bins lie on mapped faults, "
                 + "subduction zones or volcanic fields.")
+            if let physics {
+                let two = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(2))
+                let peak = physics.bins.map(\.peakCoulombMPa).max(by: { abs($0) < abs($1) }) ?? 0
+                log.append("Physics – ETAS: \(physics.directTriggered.formatted(two)) direct + "
+                    + "\(physics.cascadeTriggered.formatted(two)) later-generation triggered events over "
+                    + "\(physics.generations) generations (window branching \(physics.windowBranching.formatted(two)), "
+                    + "productivity ×\((state.physicsCalibration?.etasProductivity ?? 1).formatted(two))).")
+                log.append("Physics – ΔCFS from \(physics.coulombSources) M5+ ruptures (peak \((peak * 10).formatted(two)) bar), "
+                    + "\(physics.slowSlipSources) slow-slip sources, \(physics.activeFluidSources) active fluid sources, "
+                    + "renewal on \(physics.renewalBins) fault bins.")
+                log.append("Physics – Mc(t) elevated in \(physics.maskedBins) bins (\(physics.missingEvents.formatted(two)) "
+                    + "masked aftershocks restored), \(physics.swarmBins) swarm-like bins.")
+            }
         }
 
         // 7. Validation + feedback distribution
@@ -400,13 +439,21 @@ actor AlleyaEngine {
                 learn(record: record, outcome: outcome, cutoff: cutoff, perception: perception,
                       probabilities: probabilities, simulation: simulation, state: &state,
                       memoryEnabled: enabled(.memory), coordinationEnabled: enabled(.coordination))
+                if let physics {
+                    var calibration = state.physicsCalibration ?? PhysicsCalibration()
+                    PhysicsStage.learn(field: physics, observedCounts: ValidationStage.observedCounts(outcome).counts,
+                                       sets: state.hypothesisSets, calibration: &calibration,
+                                       learningRate: state.parameters.learningRate)
+                    state.physicsCalibration = calibration
+                }
             }
         }
         return forecast
     }
 
     static func makeForecast(probabilities: [SlotProbability], simulation: SimulationResult,
-                             perception: PerceptionReport, state: AlleyaState, cutoff: Date) -> AlleyaForecast? {
+                             perception: PerceptionReport, state: AlleyaState, cutoff: Date,
+                             physics: PhysicsField? = nil) -> AlleyaForecast? {
         let ranked = probabilities.indices.sorted { probabilities[$0].hostProbability > probabilities[$1].hostProbability }
         guard let bestSlot = ranked.first,
               let median = probabilities[bestSlot].magnitudeMedian,
@@ -454,7 +501,8 @@ actor AlleyaEngine {
                 dominantMechanism: Mechanism(rawValue: leading) ?? .background,
                 epistemicShare: p.epistemicShare,
                 tectonicSetting: TectonicPrior.contexts[p.bin].label,
-                maxMagnitude: TectonicPrior.contexts[p.bin].maxMagnitude)
+                maxMagnitude: min(TectonicPrior.contexts[p.bin].maxMagnitude, zoneSet.ceiling ?? .infinity),
+                physics: physics.map { ZonePhysics($0.bins[p.bin]) })
         }
 
         // Current stress: where prior quakes released the most strain in the last 30 days.
@@ -527,10 +575,11 @@ actor AlleyaEngine {
         }
 
         // Simulation cells: how close each trajectory came to the observed regional maximum.
+        // Every trajectory (including close-call batches) credits the cell it was written to.
         if let observedMax = record.observedLargest {
-            for j in 0..<min(SimulationStage.trajectoriesPerBatch, simulation.regionMax.count) {
-                let score = 1 - min(1, abs(simulation.regionMax[j] - observedMax) / 2)
-                state.grid.reinforce(.simulation, j, score: score, learningRate: lr)
+            for (t, regionMax) in simulation.regionMax.enumerated() {
+                let score = 1 - min(1, abs(regionMax - observedMax) / 2)
+                state.grid.reinforce(.simulation, SimulationStage.cell(forTrajectory: t), score: score, learningRate: lr)
             }
         }
 

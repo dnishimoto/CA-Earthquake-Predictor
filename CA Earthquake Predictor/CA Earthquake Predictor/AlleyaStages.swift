@@ -12,7 +12,7 @@ import Foundation
 /// Completeness magnitude of the USGS query (M2.5+, half a rounding step below).
 nonisolated let alleyaCompletenessMagnitude = 2.45
 /// Threshold for a "large" event in probability statements and calibration.
-nonisolated let alleyaLargeMagnitude = 4.5
+nonisolated let alleyaLargeMagnitude = 3.5
 /// Forecast horizons, in days, reported by the simulation stage.
 nonisolated let alleyaHorizons: [Double] = [7, 14, 30]
 
@@ -399,6 +399,11 @@ nonisolated struct HypothesisSet: Codable, Sendable {
     /// Background-rate posterior Gamma(shape, rate) and b-value posterior Gamma(shape, rate).
     var rateShape = 1.0, rateRate = 1.0
     var bShape = 10.0, bRate = 10.0 / log(10.0)
+    /// Physics-layer multiplier on the background rate (geodesy × renewal × pore fluids).
+    /// Optional so states saved before the physics layer still load.
+    var loading: Double?
+    /// Physics-layer magnitude ceiling from segmentation and coupling.
+    var ceiling: Double?
 
     var extras: [Double] { rates.map { $0 - rates[0] } }
 }
@@ -415,9 +420,11 @@ nonisolated enum HypothesisStage {
         return e.map { max(0.02, $0 / total) }
     }
 
-    /// Generates/refreshes competing explanations for every active bin.
+    /// Generates/refreshes competing explanations for every active bin. With a physics field the
+    /// background is loaded by geodesy, renewal and fluids, clustering uses the multi-generation ETAS
+    /// cascade, and migration is scaled by Coulomb and aseismic-transient stress transfer.
     static func generate(activeBins: [Int], perception: PerceptionReport, state: inout AlleyaState,
-                         relationshipsEnabled: Bool, hypothesesEnabled: Bool) {
+                         relationshipsEnabled: Bool, hypothesesEnabled: Bool, physics: PhysicsField? = nil) {
         var existing: [Int: HypothesisSet] = [:]
         for set in state.hypothesisSets { existing[set.bin] = set }
 
@@ -438,7 +445,10 @@ nonisolated enum HypothesisStage {
             // from any structure (α₀ from 0.25 to 1.25).
             set.rateShape = 0.5 * (0.5 + 2 * tectonics.proximity) + Double(obs.totalCount)
             set.rateRate = (365 + perception.historyDays) / state.rateScale
-            let background = set.rateShape / set.rateRate
+            let field = physics?.bins[bin]
+            set.loading = field?.backgroundLoading
+            set.ceiling = field?.magnitudeCeiling
+            let background = set.rateShape / set.rateRate * (set.loading ?? 1)
 
             // b-value: exponential magnitude likelihood with a Gamma prior centred on the setting's
             // typical b-value (1.0 tectonic, 1.3 volcanic).
@@ -446,20 +456,27 @@ nonisolated enum HypothesisStage {
             set.bShape = 10 + Double(obs.magnitudes.count)
             set.bRate = 10 / (tectonics.priorBValue * log(10.0)) + excess
 
-            // Clustering: Reasenberg–Jones expected count over the next 30 days.
-            let a = -1.67, b = 0.91, p = 1.08, c = 0.05
             var aftershocks = 0.0
-            for event in obs.largeRecentEvents {
-                let productivity = pow(10, a + b * (event.magnitude - alleyaCompletenessMagnitude))
-                let t1 = event.ageDays + c, t2 = event.ageDays + 30 + c
-                aftershocks += productivity * (pow(t2, 1 - p) - pow(t1, 1 - p)) / (1 - p)
+            if let field {
+                // Multi-generation ETAS cascade (completeness- and swarm-corrected) from every parent.
+                aftershocks = field.etasWindowCount
+            } else {
+                // Clustering: Reasenberg–Jones expected count over the next 30 days.
+                let a = -1.67, b = 0.91, p = 1.08, c = 0.05
+                for event in obs.largeRecentEvents {
+                    let productivity = pow(10, a + b * (event.magnitude - alleyaCompletenessMagnitude))
+                    let t1 = event.ageDays + c, t2 = event.ageDays + 30 + c
+                    aftershocks += productivity * (pow(t2, 1 - p) - pow(t1, 1 - p)) / (1 - p)
+                }
             }
             let clustering = state.rateScale * aftershocks / 30
 
-            let migration = relationshipsEnabled
+            // Physical stress transfer (ΔCFS and slow slip) can raise or, in a stress shadow, lower the rate.
+            let stressTransfer = background * ((field?.stressTransferFactor ?? 1) - 1)
+            let migration = stressTransfer + (relationshipsEnabled
                 ? background * min(3, 2 * RelationshipStage.migrationSignal(
                     into: bin, incoming: incoming, perception: perception, relationships: state.relationships))
-                : 0
+                : 0)
 
             let expectedRecent = obs.baselineMonthly(historyDays: perception.historyDays, excludingDays: 30)
             let deficit = expectedRecent >= 3 && Double(obs.recentCount) <= expectedRecent - 2 * sqrt(expectedRecent)
@@ -566,14 +583,14 @@ nonisolated enum SimulationStage {
         let batch = stochastic ? trajectoriesPerBatch : 1
         let ln10 = log(10.0)
 
-        for j in 0..<batch {
+        for _ in 0..<batch {
             var bestSlot = -1, bestMagnitude = -Double.infinity
             var flags = [Bool](repeating: false, count: sets.count)
 
             for (slot, set) in sets.enumerated() {
-                let background = sampleParameters
+                let background = (sampleParameters
                     ? Distributions.gamma(shape: set.rateShape, rate: set.rateRate, using: &state.rng)
-                    : set.rateShape / set.rateRate
+                    : set.rateShape / set.rateRate) * (set.loading ?? 1)
                 var bValue = (sampleParameters
                     ? Distributions.gamma(shape: set.bShape, rate: set.bRate, using: &state.rng)
                     : set.bShape / set.bRate) / ln10
@@ -586,9 +603,10 @@ nonisolated enum SimulationStage {
                 if stochastic {
                     let mechanism = pickMechanism(weights: set.weights, epsilon: epsilon, rng: &state.rng)
                     result.mechanismUse[mechanism] += 1
-                    rate = background + set.extras[mechanism]
+                    // A stress shadow gives a negative extra; a rate can never drop below zero.
+                    rate = max(0, background + set.extras[mechanism])
                 } else {
-                    rate = background + zip(set.weights, set.extras).reduce(0) { $0 + $1.0 * $1.1 }
+                    rate = max(0, background + zip(set.weights, set.extras).reduce(0) { $0 + $1.0 * $1.1 })
                 }
 
                 let mean = rate * 30
@@ -600,13 +618,25 @@ nonisolated enum SimulationStage {
                     result.largeProbabilitySum[slot * alleyaHorizons.count + h] += 1 - exp(-rate * days * largeFraction)
                 }
 
-                // Largest of N Gutenberg–Richter magnitudes via inverse CDF of the maximum.
-                let count = stochastic ? Double(Distributions.poisson(mean: mean, using: &state.rng)) : mean
-                guard count >= (stochastic ? 1 : 0.05) else { continue }
-                let u = stochastic ? state.rng.uniform() : 0.5
-                var magnitude = alleyaCompletenessMagnitude - log10(max(1 - pow(u, 1 / count), 1e-12)) / bValue
-                // Physical ceiling from the tectonic setting (megathrust, crustal fault or interior).
-                let ceiling = TectonicPrior.contexts[set.bin].maxMagnitude
+                var magnitude: Double
+                if stochastic {
+                    // Largest of N Gutenberg–Richter magnitudes via inverse CDF of the maximum,
+                    // with an integer event count N drawn from the Poisson distribution.
+                    let count = Distributions.poisson(mean: mean, using: &state.rng)
+                    guard count >= 1 else { continue }
+                    let u = state.rng.uniform()
+                    magnitude = alleyaCompletenessMagnitude
+                        - log10(max(1 - pow(u, 1 / Double(count)), 1e-12)) / bValue
+                } else {
+                    // Deterministic projection: the median of the 30-day maximum under a Poisson
+                    // process, P(max < m) = exp(−mean · 10^(−b(m − Mc))). When P(no event) =
+                    // exp(−mean) ≥ ½ the median outcome is "no event", so none is recorded.
+                    guard mean > log(2.0) else { continue }
+                    magnitude = alleyaCompletenessMagnitude + log10(mean / log(2.0)) / bValue
+                }
+                // Physical ceiling from the tectonic setting (megathrust, crustal fault or interior),
+                // tightened by fault segmentation and coupling when the physics layer supplies one.
+                let ceiling = min(TectonicPrior.contexts[set.bin].maxMagnitude, set.ceiling ?? .infinity)
                 if !magnitude.isFinite || magnitude > ceiling {
                     result.constraintViolations += 1
                     magnitude = ceiling
@@ -624,15 +654,21 @@ nonisolated enum SimulationStage {
                 result.hostMagnitudes[bestSlot].append(bestMagnitude)
             }
             let regionMax = bestSlot >= 0 ? bestMagnitude : alleyaCompletenessMagnitude
+            // Trajectory t always maps to simulation cell t % 1,000, so a second close-call batch
+            // updates the same cells in order and validation can credit them consistently.
+            let cell = Self.cell(forTrajectory: result.trajectories)
             result.regionMax.append(regionMax)
             result.largeIndicator.append(contentsOf: flags)
             result.trajectories += 1
 
-            if j < SimulationStage.trajectoriesPerBatch {
-                state.grid.transition(.simulation, j, input: (regionMax - alleyaLargeMagnitude) / 1.5)
-                state.grid[.simulation, j].value = regionMax
-            }
+            state.grid.transition(.simulation, cell, input: (regionMax - alleyaLargeMagnitude) / 1.5)
+            state.grid[.simulation, cell].value = regionMax
         }
+    }
+
+    /// Simulation cell that represents trajectory `index` (batches wrap around the 1,000 cells).
+    static func cell(forTrajectory index: Int) -> Int {
+        index % AlleyaStage.simulation.cellCount
     }
 
     private static func pickMechanism(weights: [Double], epsilon: Double, rng: inout SeededGenerator) -> Int {
@@ -858,7 +894,8 @@ nonisolated enum ValidationStage {
 nonisolated enum CoordinationStage {
     /// Allocates the hypothesis/simulation budget to the bins that most need attention:
     /// active, uncertain, recently mispredicted, anomalous or hosting recent large events.
-    static func allocate(perception: PerceptionReport, state: inout AlleyaState, enabled: Bool) -> [Int] {
+    static func allocate(perception: PerceptionReport, state: inout AlleyaState, enabled: Bool,
+                         physics: PhysicsField? = nil) -> [Int] {
         var priorities: [(bin: Int, priority: Double)] = []
         for b in 0..<ForecastRegion.binCount {
             let obs = perception.bins[b]
@@ -872,6 +909,11 @@ nonisolated enum CoordinationStage {
                     + 0.3 * abs(obs.anomaly)
                     + (obs.largeRecentEvents.isEmpty ? 0 : 1)
                     + TectonicPrior.contexts[b].proximity
+                    // Physics: expected triggering and any strong stress / fluid perturbation.
+                    + (physics.map {
+                        log1p($0.bins[b].etasWindowCount)
+                            + 0.5 * abs(log($0.bins[b].stressTransferFactor * $0.bins[b].fluidFactor))
+                    } ?? 0)
                 : Double(obs.totalCount)
             priorities.append((b, priority))
             state.grid.transition(.coordination, b, input: priority / 3 - 1)

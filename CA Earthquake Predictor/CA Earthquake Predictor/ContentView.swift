@@ -8,6 +8,11 @@
 import SwiftUI
 import MapKit
 
+enum MapSelection: Hashable {
+    case quake(Earthquake.ID)
+    case zone(Int)
+}
+
 struct ContentView: View {
     /// Camera framing that covers all of California.
     private static let california = MapCameraPosition.region(
@@ -23,10 +28,10 @@ struct ContentView: View {
     @State private var quakes: [Earthquake] = []
     @State private var isLoading = false
     @State private var statusMessage: String?
-    @State private var selectedID: Earthquake.ID?
+    @State private var selection: MapSelection?
     @State private var position = ContentView.california
     @State private var loadTask: Task<Void, Never>?
-    @State private var minimumSize = QuakeSizeFilter.m4
+    @State private var minimumSize = QuakeSizeFilter.m3
     /// Minimum chance of M4.5+ within 30 days for a future zone to be shown as an F pin.
     @State private var acceptance = ForecastAcceptance.p50
 
@@ -42,7 +47,6 @@ struct ContentView: View {
     /// JSON snapshot of the automaton's data, regenerated after each forecast.
     @State private var exportURL: URL?
 
-    private static let forecastTag = "alleya-forecast"
     /// One engine for the app's lifetime; it persists what it learns to disk.
     private static let engine = AlleyaEngine()
 
@@ -54,7 +58,8 @@ struct ContentView: View {
     )
 
     private var selectedQuake: Earthquake? {
-        visibleQuakes.first { $0.id == selectedID }
+        guard case .quake(let id) = selection else { return nil }
+        return visibleQuakes.first { $0.id == id }
     }
 
     /// Fetched quakes at or above the size chosen in the dropdown.
@@ -72,15 +77,12 @@ struct ContentView: View {
     }
 
     private var selectedZone: StressZone? {
-        futureZones.first { Self.zoneTag($0) == selectedID }
-    }
-
-    private static func zoneTag(_ zone: StressZone) -> String {
-        "\(forecastTag)-\(zone.bin)"
+        guard case .zone(let bin) = selection else { return nil }
+        return futureZones.first { $0.bin == bin }
     }
 
     var body: some View {
-        Map(position: $position, selection: $selectedID) {
+        Map(position: $position, selection: $selection) {
             // Current stress: orange areas where prior quakes released strain in the last 30 days.
             ForEach(forecast?.currentStress ?? []) { area in
                 MapCircle(
@@ -99,7 +101,7 @@ struct ContentView: View {
                     QuakePin(color: color(for: quake.magnitude))
                 }
                 .annotationTitles(.hidden)
-                .tag(quake.id)
+                .tag(MapSelection.quake(quake.id))
             }
             // Future stress: one blue F pin per predicted zone.
             ForEach(futureZones) { zone in
@@ -111,7 +113,7 @@ struct ContentView: View {
                     ForecastPin(magnitude: zone.magnitude, probability: zone.largeProbability[2])
                 }
                 .annotationTitles(.hidden)
-                .tag(Self.zoneTag(zone))
+                .tag(MapSelection.zone(zone.bin))
             }
         }
         .mapStyle(.standard(elevation: .flat))
@@ -132,7 +134,8 @@ struct ContentView: View {
         .sheet(isPresented: $showAlleyaPanel) {
             if let alleyaResult {
                 AlleyaPanelView(result: alleyaResult, engine: Self.engine, historyEvents: historyEvents,
-                                historyStart: historyStart, cutoff: forecastCutoff)
+                                historyStart: historyStart, cutoff: forecastCutoff,
+                                onReset: clearForecastState)
             }
         }
     }
@@ -261,7 +264,7 @@ struct ContentView: View {
                     .font(.headline)
                 Spacer()
                 Button {
-                    selectedID = nil
+                    selection = nil
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -292,7 +295,7 @@ struct ContentView: View {
                     .font(.headline)
                 Spacer()
                 Button {
-                    selectedID = nil
+                    selection = nil
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -315,6 +318,13 @@ struct ContentView: View {
             Text("Leading explanation: \(zone.dominantMechanism.title) · "
                 + "uncertainty \(zone.epistemicShare.formatted(percent)) epistemic")
                 .foregroundStyle(.secondary)
+            if let physics = zone.physics {
+                ForEach(physics.lines, id: \.self) { line in
+                    Text(line)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
             Text("Experimental statistical forecast — not an official earthquake prediction.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -327,6 +337,19 @@ struct ContentView: View {
 
     // MARK: - Data
 
+    private func clearForecastState() {
+        if case .zone = selection {
+            selection = nil
+        }
+        forecast = nil
+        alleyaResult = nil
+        historyEvents = []
+        // Remove the exported snapshot so the erased state can't still be shared.
+        if let exportURL { try? FileManager.default.removeItem(at: exportURL) }
+        exportURL = nil
+        forecastMessage = nil
+    }
+
     private func fetch() {
         // The window runs from Boise midnight on the start day through Boise midnight
         // after the end day, then is sent to USGS as UTC.
@@ -338,7 +361,7 @@ struct ContentView: View {
         loadTask?.cancel()
         isLoading = true
         statusMessage = nil
-        selectedID = nil
+        selection = nil
 
         let client = USGSEarthquakeClient(minMagnitude: minimumSize.rawValue)
         loadTask = Task {
@@ -378,7 +401,7 @@ struct ContentView: View {
                 forecast = result.forecast
                 exportURL = try? await Self.engine.exportFile(events: events, historyStart: start, cutoff: cutoff)
                 if let forecast = result.forecast {
-                    selectedID = "\(Self.forecastTag)-\(forecast.bin)"
+                    selection = .zone(forecast.bin)
                     // Clear the message so the live "N F zones" count (which follows the
                     // acceptance filter) is shown instead.
                     forecastMessage = nil
@@ -399,103 +422,3 @@ struct ContentView: View {
     }
 }
 
-/// Minimum quake size offered in the filter dropdown.
-enum QuakeSizeFilter: Double, CaseIterable, Identifiable {
-    case m2_5 = 2.5, m3 = 3.0, m4 = 4.0, m4_5 = 4.5, m5 = 5.0, m6 = 6.0
-
-    var id: Double { rawValue }
-    var title: String { "M\(rawValue.formatted(.number.precision(.fractionLength(0...1))))+" }
-}
-
-/// Teardrop map-pin outline: a round head that tapers to a point at the bottom centre.
-private struct PinShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let radius = rect.width / 2
-        let center = CGPoint(x: rect.midX, y: rect.minY + radius)
-        let tip = CGPoint(x: rect.midX, y: rect.maxY)
-        // Angle (from straight down) at which the sides leave the head tangentially.
-        let tangent = acos(min(1, radius / max(tip.y - center.y, radius)))
-
-        var path = Path()
-        path.move(to: tip)
-        path.addArc(center: center, radius: radius,
-                    startAngle: .radians(.pi / 2 + tangent),
-                    endAngle: .radians(.pi / 2 - tangent),
-                    clockwise: false)
-        path.closeSubpath()
-        return path
-    }
-}
-
-/// Acceptance threshold for future predictions: a zone becomes an F pin when its chance of an
-/// M4.5+ quake within 30 days is greater than this.
-enum ForecastAcceptance: Double, CaseIterable, Identifiable {
-    case p10 = 0.10, p25 = 0.25, p50 = 0.50, p75 = 0.75, p90 = 0.90
-
-    var id: Double { rawValue }
-    var title: String { "> \(rawValue.formatted(.percent.precision(.fractionLength(0))))" }
-}
-
-/// Classic teardrop map pin for an observed quake, colored by size.
-private struct QuakePin: View {
-    let color: Color
-
-    var body: some View {
-        PinShape()
-            .fill(color)
-            .overlay(PinShape().stroke(.black.opacity(0.45), lineWidth: 1))
-            .overlay(alignment: .top) {
-                Circle()
-                    .fill(.white)
-                    .frame(width: 6, height: 6)
-                    .padding(.top, 5)
-            }
-            .frame(width: 16, height: 24)
-            .shadow(color: .black.opacity(0.35), radius: 1, y: 1)
-    }
-}
-
-/// Blue teardrop "F" pin marking a predicted future stress zone. Higher-probability zones draw larger.
-private struct ForecastPin: View {
-    let magnitude: Double
-    /// P(M4.5+ within 30 days) for the zone.
-    let probability: Double
-
-    var body: some View {
-        let width = 26 + 12 * min(max(probability, 0), 1)
-        VStack(spacing: 2) {
-            Text("M\(magnitude.formatted(.number.precision(.fractionLength(1))))")
-                .font(.caption2.bold())
-                .foregroundStyle(.white)
-                .padding(.horizontal, 4)
-                .background(.blue, in: .capsule)
-            PinShape()
-                .fill(.blue)
-                .overlay(PinShape().stroke(.white, lineWidth: 2))
-                .overlay(alignment: .top) {
-                    Text("F")
-                        .font(.headline.bold())
-                        .foregroundStyle(.white)
-                        .frame(width: width, height: width)
-                }
-                .frame(width: width, height: width * 1.45)
-        }
-        .shadow(color: .black.opacity(0.4), radius: 2)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Forecast zone, magnitude \(magnitude.formatted(.number.precision(.fractionLength(1))))")
-    }
-}
-
-#Preview("Pins") {
-    HStack(alignment: .bottom, spacing: 24) {
-        QuakePin(color: .yellow)
-        QuakePin(color: .red)
-        ForecastPin(magnitude: 5.2, probability: 0.4)
-    }
-    .padding()
-    .background(.gray.opacity(0.3))
-}
-
-#Preview {
-    ContentView()
-}

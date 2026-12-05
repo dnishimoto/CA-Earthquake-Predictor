@@ -43,6 +43,22 @@ struct AlleyaArchitectureTests {
         #expect(kansas.label == nil)
     }
 
+    @Test func volcanoNearATrenchKeepsTheVolcanicBValuePrior() {
+        // Volcán de Fuego sits above the Middle America subduction zone and near the Motagua fault.
+        let fuego = TectonicPrior.context(latitude: 14.4736, longitude: -90.8806)
+        #expect(fuego.structureDistanceKm <= TectonicPrior.structureReachKm)
+        #expect(fuego.volcanoDistanceKm < 1)
+        #expect(fuego.priorBValue == 1.3)
+        #expect(fuego.maxMagnitude > 7.5)              // the structure still sets the ceiling
+    }
+
+    @Test func mapSelectionNeverCollidesBetweenQuakesAndZones() {
+        // With string tags, a quake whose id happened to equal a zone tag would select the zone.
+        #expect(MapSelection.quake("alleya-forecast-5") != MapSelection.zone(5))
+        #expect(MapSelection.quake("5") != MapSelection.zone(5))
+        #expect(MapSelection.zone(5) == MapSelection.zone(5))
+    }
+
     @Test func crpsIsZeroForPerfectDeterministicForecast() {
         #expect(abs(Distributions.crps(samples: [5, 5, 5, 5], observed: 5)) < 1e-12)
         #expect(Distributions.crps(samples: [5, 5, 5, 5], observed: 6) > 0.99)
