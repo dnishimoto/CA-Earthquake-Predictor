@@ -255,7 +255,9 @@ actor AlleyaEngine {
 
     /// Learns from every closed 30-day window in the history, then forecasts the window that
     /// starts at `cutoff`. Only events before each prediction time are ever used to make it.
-    func run(events: [Earthquake], historyStart: Date, cutoff: Date) -> AlleyaRunResult {
+    /// `progress` receives the completed fraction (0...1) of the cellular automaton cycles.
+    func run(events: [Earthquake], historyStart: Date, cutoff: Date,
+             progress: (@Sendable (Double) -> Void)? = nil) -> AlleyaRunResult {
         let clock = ContinuousClock()
         let started = clock.now
         var log: [String] = []
@@ -278,7 +280,8 @@ actor AlleyaEngine {
         }
 
         let forecast = Self.walkForward(state: &state, events: events, historyStart: historyStart,
-                                        cutoff: cutoff, disabled: [], physics: physicsInputs, log: &log)
+                                        cutoff: cutoff, disabled: [], physics: physicsInputs, log: &log,
+                                        progress: progress)
         if let forecast {
             state.forecastLog.removeAll { $0.outcome == nil && $0.windowStart == forecast.windowStart }
             state.forecastLog.append(forecast)
@@ -326,10 +329,16 @@ actor AlleyaEngine {
     /// `physics` nil disables the physics layer (used by the ablation study).
     static func walkForward(state: inout AlleyaState, events: [Earthquake], historyStart: Date, cutoff: Date,
                             disabled: Set<AlleyaStage>, physics: PhysicsInputs? = .northAmericaDefaults,
-                            log: inout [String]) -> AlleyaForecast? {
+                            log: inout [String],
+                            progress: (@Sendable (Double) -> Void)? = nil) -> AlleyaForecast? {
         let window = forecastDays * 86_400
         var t = historyStart.addingTimeInterval(60 * 86_400)
         var learned = 0
+        // Total steps = every walk-forward window plus the final live forecast cycle.
+        let windowCount = max(0, Int((cutoff.timeIntervalSince(t) / window).rounded(.down)))
+        let totalSteps = Double(windowCount + 1)
+        var completedSteps = 0.0
+        progress?(0)
         while t.addingTimeInterval(window) <= cutoff {
             let end = t.addingTimeInterval(window)
             // Skip windows already learned in an earlier session (continuous, not repeated, learning).
@@ -341,10 +350,14 @@ actor AlleyaEngine {
                 learned += 1
             }
             t = end
+            completedSteps += 1
+            progress?(min(completedSteps / totalSteps, 1))
         }
         log.append("Walk-forward learning: \(learned) new validated 30-day cycles (\(state.cycleHistory.count) total).")
-        return cycle(state: &state, events: events, historyStart: historyStart, cutoff: cutoff,
-                     outcome: nil, disabled: disabled, physics: physics, log: &log)
+        let forecast = cycle(state: &state, events: events, historyStart: historyStart, cutoff: cutoff,
+                             outcome: nil, disabled: disabled, physics: physics, log: &log)
+        progress?(1)
+        return forecast
     }
 
     /// One pass through all eight stages. `outcome` is nil for a live forecast and contains the

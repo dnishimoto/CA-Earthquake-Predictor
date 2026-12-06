@@ -804,7 +804,7 @@ nonisolated enum PhysicsStage {
         foreshocksAndSwarms(into: &field, events: usable, cutoff: cutoff)
         etasCascade(into: &field, events: usable, cutoff: cutoff, etas: etas, scale: scale)
         stressTransfer(into: &field, events: usable, cutoff: cutoff, inputs: inputs)
-        fluids(into: &field, inputs: inputs, year: year)
+        fluids(into: &field, perception: perception, inputs: inputs, year: year)
         return field
     }
 
@@ -1085,7 +1085,8 @@ nonisolated enum PhysicsStage {
 
     // MARK: Module 5: pore-fluid pressure
 
-    private static func fluids(into field: inout PhysicsField, inputs: PhysicsInputs, year: Double) {
+    private static func fluids(into field: inout PhysicsField, perception: PerceptionReport,
+                               inputs: PhysicsInputs, year: Double) {
         let reachKm = 400.0
         var active = Set<String>()
         for bin in 0..<ForecastRegion.binCount {
@@ -1112,8 +1113,11 @@ nonisolated enum PhysicsStage {
                 }
                 total += min(factor, 20)
             }
-            let factor = total / Double(PhysicsGeometry.samplePoints[bin].count)
-            field.bins[bin].fluidFactor = factor
+            // The catalog background already contains induced seismicity where it is well sampled,
+            // so the fluid forcing counts fully only where the catalog is sparse.
+            let raw = total / Double(PhysicsGeometry.samplePoints[bin].count)
+            let weight = 1 / (1 + Double(perception.bins[bin].totalCount) / 20)
+            field.bins[bin].fluidFactor = exp(weight * log(raw))
             field.bins[bin].porePressureMPa = peakPressure
             field.bins[bin].fluidSource = strongest?.name
             if let name = strongest?.name { active.insert(name) }

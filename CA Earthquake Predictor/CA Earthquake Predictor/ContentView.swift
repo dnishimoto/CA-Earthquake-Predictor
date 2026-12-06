@@ -42,10 +42,14 @@ struct ContentView: View {
     @State private var historyStart = Date.now
     @State private var forecastCutoff = Date.now
     @State private var isForecasting = false
+    /// Fraction (0...1) of cellular automaton cycles completed; nil when the automaton isn't running.
+    @State private var automatonProgress: Double?
     @State private var forecastMessage: String?
     @State private var showAlleyaPanel = false
+    @State private var showAbout = false
     /// JSON snapshot of the automaton's data, regenerated after each forecast.
     @State private var exportURL: URL?
+    @State private var isFetchingAndForecasting = false
 
     /// One engine for the app's lifetime; it persists what it learns to disk.
     private static let engine = AlleyaEngine()
@@ -138,121 +142,192 @@ struct ContentView: View {
                                 onReset: clearForecastState)
             }
         }
+        .sheet(isPresented: $showAbout) {
+            AboutView()
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button {
+                    showAbout = true
+                } label: {
+                    Image(systemName: "info.circle")
+                }
+                .help("Learn about the earthquake data, filters, and map.")
+                .accessibilityLabel("Earthquake information")
+
+                if let exportURL {
+                    ShareLink(item: exportURL) {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    .help("Export the model data as a JSON file.")
+                    .accessibilityLabel("Export JSON")
+                } else {
+                    Image(systemName: "square.and.arrow.down")
+                        .foregroundStyle(.tertiary)
+                        .help("Generate model data before exporting JSON.")
+                        .accessibilityLabel("JSON export unavailable")
+                }
+            }
+        }
     }
 
-    // MARK: - Controls
+
 
     private var controlPanel: some View {
-        VStack(spacing: 8) {
-            HStack {
-                DatePicker("From", selection: $startDate, in: ...endDate, displayedComponents: .date)
-                DatePicker("To", selection: $endDate, in: startDate..., displayedComponents: .date)
-            }
-            // Show and interpret the picked days in Boise local time.
-            .environment(\.timeZone, BoiseTime.timeZone)
 
-            HStack {
-                Picker("Quake size", selection: $minimumSize) {
+        // Scrolls horizontally so all controls remain reachable on narrow screens.
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+
+                // MARK: - Always Visible Date Range
+
+                VStack(spacing: 4) {
+                    DatePicker(
+                        "From",
+                        selection: $startDate,
+                        in: ...endDate,
+                        displayedComponents: .date
+                    )
+                    .datePickerStyle(.compact)
+                    .help("Select the beginning of the earthquake search period.")
+
+                    DatePicker(
+                        "To",
+                        selection: $endDate,
+                        in: startDate...,
+                        displayedComponents: .date
+                    )
+                    .datePickerStyle(.compact)
+                    .help("Select the end of the earthquake search period.")
+                }
+
+                Divider()
+                    .frame(height: 24)
+
+                // MARK: - Earthquake Magnitude
+
+                Picker("Magnitude", selection: $minimumSize) {
                     ForEach(QuakeSizeFilter.allCases) { size in
                         Text(size.title).tag(size)
                     }
                 }
                 .pickerStyle(.menu)
+                .help("Choose the minimum earthquake magnitude.")
+
+                // MARK: - Fetch and Forecast
 
                 Button {
-                    fetch()
+                    Task {
+                        isFetchingAndForecasting = true
+                        isLoading = true
+                        isForecasting = true
+                        do {
+                            await withCheckedContinuation { continuation in
+                                fetch()
+                                // Wait for fetch completion by polling isLoading
+                                Task {
+                                    while isLoading {
+                                        try? await Task.sleep(nanoseconds: 50_000_000)
+                                    }
+                                    continuation.resume()
+                                }
+                            }
+                            runForecast()
+                        } catch {
+                            // Errors handled inside fetch & runForecast
+                        }
+                        isFetchingAndForecasting = false
+                        isLoading = false
+                        isForecasting = false
+                    }
                 } label: {
-                    Label("Fetch Quakes", systemImage: "arrow.down.circle")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isLoading)
-
-                Button {
-                    withAnimation { position = Self.california }
-                } label: {
-                    Label("California", systemImage: "scope")
-                        .labelStyle(.iconOnly)
-                }
-                .buttonStyle(.bordered)
-
-                Spacer()
-
-                if isLoading {
-                    ProgressView()
-                } else if let statusMessage {
-                    Text(statusMessage)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.trailing)
-                } else if !quakes.isEmpty {
-                    Text("\(visibleQuakes.count.formatted()) events")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            HStack {
-                Button {
-                    runForecast()
-                } label: {
-                    Label("Forecast 30 Days", systemImage: "sparkles")
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.circle.fill")
+                        Image(systemName: "sparkles")
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.blue)
-                .disabled(isForecasting)
+                .help("Fetch earthquakes and generate the 30-day forecast.")
+                .accessibilityLabel("Fetch and forecast earthquakes")
+                .disabled(isLoading || isForecasting || isFetchingAndForecasting)
 
-                Picker("Forecast acceptance", selection: $acceptance) {
+                // MARK: - Forecast Acceptance
+
+                Picker("Acceptance", selection: $acceptance) {
                     ForEach(ForecastAcceptance.allCases) { level in
                         Text(level.title).tag(level)
                     }
                 }
                 .pickerStyle(.menu)
                 .tint(.blue)
+                .help("Select the acceptance criteria for forecast results.")
 
                 Button {
                     showAlleyaPanel = true
                 } label: {
-                    Label("Alleya ML details", systemImage: "square.grid.3x3.fill")
-                        .labelStyle(.iconOnly)
+                    Image(systemName: "square.grid.3x3.fill")
                 }
                 .buttonStyle(.bordered)
+                .help("Inspect the machine learning model, analysis, and results.")
+                .accessibilityLabel("Machine learning details")
                 .disabled(alleyaResult == nil)
 
-                if let exportURL {
-                    ShareLink(item: exportURL) {
-                        Label("Download automaton JSON", systemImage: "square.and.arrow.down")
-                            .labelStyle(.iconOnly)
-                    }
-                    .buttonStyle(.bordered)
-                } else {
-                    Button {} label: {
-                        Label("Download automaton JSON", systemImage: "square.and.arrow.down")
-                            .labelStyle(.iconOnly)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(true)
+                // MARK: - Activity Status
+
+                if let automatonProgress {
+                    ProgressView(value: automatonProgress)
+                        .progressViewStyle(.linear)
+                        .frame(width: 80)
+                        .help("Running the cellular automaton: \(automatonProgress.formatted(.percent.precision(.fractionLength(0)))) complete.")
+                        .accessibilityLabel("Cellular automaton progress")
+                } else if isFetchingAndForecasting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .help("Fetching earthquake data and calculating the earthquake forecast.")
+                } else if isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .help("Loading earthquake data.")
+                } else if isForecasting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .help("Calculating the earthquake forecast.")
                 }
 
-                Spacer()
-
-                if isForecasting {
-                    ProgressView()
+                if let statusMessage {
+                    Text(statusMessage)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 } else if let forecastMessage {
                     Text(forecastMessage)
-                        .font(.footnote)
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.trailing)
+                        .lineLimit(1)
                 } else if forecast != nil {
-                    Text("\(futureZones.count) F zones")
-                        .font(.footnote)
+                    Text("\(futureZones.count) zones")
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .help("Number of forecast zones generated.")
                 }
+
+                Spacer(minLength: 2)
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
         }
-        .padding()
-        .background(.regularMaterial, in: .rect(cornerRadius: 16))
+        .environment(\.timeZone, BoiseTime.timeZone)
+        .controlSize(.regular)
+        .background(
+            .regularMaterial,
+            in: RoundedRectangle(cornerRadius: 10)
+        )
         .padding(.horizontal)
     }
+
+
 
     private func detailCard(for quake: Earthquake) -> some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -393,7 +468,22 @@ struct ContentView: View {
             do {
                 let events = try await regionalClient.fetchEarthquakes(start: start, end: cutoff)
                 forecastMessage = "Alleya is learning from \(events.count.formatted()) events…"
-                let result = await Self.engine.run(events: events, historyStart: start, cutoff: cutoff)
+
+                // Stream progress from the engine actor back to the main actor for the progress bar.
+                let (progressStream, progressContinuation) = AsyncStream.makeStream(
+                    of: Double.self, bufferingPolicy: .bufferingNewest(1))
+                automatonProgress = 0
+                let progressTask = Task {
+                    for await value in progressStream {
+                        automatonProgress = value
+                    }
+                }
+                let result = await Self.engine.run(events: events, historyStart: start, cutoff: cutoff) { value in
+                    progressContinuation.yield(value)
+                }
+                progressContinuation.finish()
+                await progressTask.value
+                automatonProgress = nil
                 historyEvents = events
                 historyStart = start
                 forecastCutoff = cutoff

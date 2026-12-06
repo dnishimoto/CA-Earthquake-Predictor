@@ -14,8 +14,11 @@ struct CA_Earthquake_PredictorApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                .environment(\.managedObjectContext, persistenceController.container.viewContext)
+            // NavigationStack provides the navigation bar that hosts ContentView's toolbar items.
+            NavigationStack {
+                ContentView()
+                    .environment(\.managedObjectContext, persistenceController.container.viewContext)
+            }
         }
     }
 }

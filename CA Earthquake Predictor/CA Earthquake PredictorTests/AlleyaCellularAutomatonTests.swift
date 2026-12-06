@@ -725,8 +725,9 @@ struct FeedbackCycleTests {
     @Test func ablationComparesTheFullArchitectureWithEachGroupDisabled() async {
         let results = await AlleyaEngine(persistent: false).runAblation(
             events: Self.events, historyStart: Self.start, cutoff: Self.start.addingTimeInterval(240 * day))
-        #expect(results.count == 8)
+        #expect(results.count == 9)
         #expect(results.first?.name == "Full architecture")
+        #expect(results.last?.name == "Without physics layer")
         #expect(results.allSatisfy { $0.metrics.cycles == 6 })
     }
 }
